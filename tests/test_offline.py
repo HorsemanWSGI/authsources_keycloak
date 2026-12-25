@@ -104,3 +104,19 @@ def test_create_passes_extra_properties():
         "credentials": [{"value": "secret", "type": "password"}],
         "groups": ["temporary"], "attributes": {"k": ["v"]},
     }]
+
+
+@pytest.mark.parametrize("config, name", [
+    ({}, "Access-Token"),
+    ({"header": "X-Token"}, "X-Token"),
+])
+def test_preflight_reads_the_header_by_its_name(config, name):
+    source = NS(
+        config=config,
+        decode_token=lambda token: {"preferred_username": token},
+        usertype=lambda uid, data: (uid, data))
+    preflight = actions.Preflight(source).preflight
+
+    assert preflight(NS(headers={name: "john"})) == (
+        "john", {"preferred_username": "john"})
+    assert preflight(NS(headers={"Other": "john"})) is None
