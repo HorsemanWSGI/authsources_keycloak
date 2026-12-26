@@ -3,12 +3,12 @@ import typing as t
 from authsources import source, protocols
 from authsources.errors import MagicLinkError, UserExists
 from authsources.json import JSONSchema
-from keycloak.exceptions import KeycloakPostError
+from jwcrypto.common import JWException
+from keycloak.exceptions import KeycloakAuthenticationError, KeycloakPostError
 from authsources_keycloak.source import KeycloakUser
 
 
-class Fetch(source.SourceAction):
-    __protocols__ = (protocols.Getter,)
+class Fetch(source.SourceAction, protocols.Fetch):
 
     schema = None
 
@@ -21,15 +21,18 @@ class Fetch(source.SourceAction):
             return user
 
 
-class Preflight(source.SourceAction):
-    __protocols__ = (protocols.Preflight,)
+class Preflight(source.SourceAction, protocols.Preflight):
 
     schema = None
 
     def preflight(self, request: protocols.RequestProtocol):
         name = self.source.config.get("header", "Access-Token")
         if token := request.headers.get(name):
-            token_info = self.source.decode_token(token=token)
+            try:
+                token_info = self.source.decode_token(token=token)
+            except (JWException, ValueError):
+                # Forged, expired, or not a token.
+                return None
             user = self.source.usertype(
                 token_info['preferred_username'],
                 data=token_info
@@ -37,9 +40,7 @@ class Preflight(source.SourceAction):
             return user
 
 
-class Search(source.SourceAction):
-
-    __protocols__ = (protocols.Search,)
+class Search(source.SourceAction, protocols.Search):
 
     schema = JSONSchema({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -58,7 +59,7 @@ class Search(source.SourceAction):
     })
 
     def count(self, criterions: dict) -> int:
-        return self.source.admin.users_count({"q": criterions})
+        return self.source.admin.users_count(criterions)
 
     def search(self, criterions: dict, index: int = 0, limit: int = 10):
         results = self.source.admin.get_users(
@@ -68,9 +69,7 @@ class Search(source.SourceAction):
             yield self.source.usertype(user['username'], data=user)
 
 
-class Challenge(source.SourceAction):
-
-    __protocols__ = (protocols.Challenge,)
+class Challenge(source.SourceAction, protocols.Challenge):
 
     schema = JSONSchema({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -99,8 +98,16 @@ class Challenge(source.SourceAction):
             )
         except KeycloakAuthenticationError:
             return None
+        except KeycloakPostError as exc:
+            # Recent versions of Keycloak refuse a login with a 400, not a 401.
+            if (exc.response_code == 400
+                    and b"invalid_grant" in (exc.response_body or b"")):
+                return None
+            raise
 
-        token_info = self.source.decode_token(token["access_token"])
+        # It comes from Keycloak itself, not from the request.
+        token_info = self.source.decode_token(
+            token["access_token"], validate=False)
         user = self.source.usertype(
             credentials["username"],
             token_info,
@@ -108,9 +115,7 @@ class Challenge(source.SourceAction):
         return user
 
 
-class Create(source.SourceAction):
-
-    __protocols__ = (protocols.Create,)
+class Create(source.SourceAction, protocols.Create):
 
     schema = JSONSchema({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -151,9 +156,7 @@ class Create(source.SourceAction):
         return True
 
 
-class Update(source.SourceAction):
-
-    __protocols__ = (protocols.Update,)
+class Update(source.SourceAction, protocols.Update):
 
     schema = JSONSchema({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -179,9 +182,7 @@ class Update(source.SourceAction):
         return False
 
 
-class Delete(source.SourceAction):
-
-    __protocols__ = (protocols.Delete,)
+class Delete(source.SourceAction, protocols.Delete):
 
     schema = None
 
@@ -192,9 +193,7 @@ class Delete(source.SourceAction):
         return False
 
 
-class Groups(source.SourceAction):
-
-    __protocols__ = (protocols.Groups,)
+class Groups(source.SourceAction, protocols.Groups):
 
     schema = None
 
@@ -207,9 +206,7 @@ class Groups(source.SourceAction):
         return self.source.admin.get_user_groups(user_id=kuid)
 
 
-class GroupCreate(source.SourceAction):
-
-    __protocols__ = (protocols.GroupCreate,)
+class GroupCreate(source.SourceAction, protocols.GroupCreate):
 
     schema = JSONSchema({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -231,13 +228,13 @@ class GroupCreate(source.SourceAction):
 
     def create_group(self, data: dict, *, parent: str | None = None) -> bool:
         self.schema.validate(data)
-        self.source.admin.create_group(data)
+        if parent is not None:
+            parent = self.source.admin.get_group_by_path(parent)["id"]
+        self.source.admin.create_group(data, parent=parent)
         return True
 
 
-class GroupDelete(source.SourceAction):
-
-    __protocols__ = (protocols.GroupDelete,)
+class GroupDelete(source.SourceAction, protocols.GroupDelete):
 
     def delete_group(self, groupid: str) -> bool:
         group = self.source.admin.get_group_by_path(groupid)
@@ -245,16 +242,13 @@ class GroupDelete(source.SourceAction):
         return True
 
 
-class GroupManage(source.SourceAction):
-
-    __protocols__ = (protocols.GroupManage,)
+class GroupManage(source.SourceAction, protocols.GroupManage):
 
     schema = None
 
     def list_group_users(self, groupid: str):
         group = self.source.admin.get_group_by_path(groupid)
         group_members = self.source.admin.get_group_members(group["id"])
-        users = []
         for data in group_members:
             yield self.source.usertype(
                 id=data["username"],
@@ -274,9 +268,7 @@ class GroupManage(source.SourceAction):
         return True
 
 
-class ChangePassword(source.SourceAction):
-
-    __protocols__ = (protocols.ChangePassword,)
+class ChangePassword(source.SourceAction, protocols.ChangePassword):
 
     schema = None
 
@@ -291,14 +283,12 @@ class ChangePassword(source.SourceAction):
         return False
 
 
-class MagicLink(source.SourceAction):
+class MagicLink(source.SourceAction, protocols.MagicLink):
     """Magic links through the ``keycloak-magic-link`` extension, that
     needs to be deployed on the Keycloak server.
 
     The link logs into the client of the source's connection.
     """
-
-    __protocols__ = (protocols.MagicLink,)
 
     schema = None
     ttl: int = 604800  # seconds, used when the caller gives none.

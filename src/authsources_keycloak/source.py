@@ -1,12 +1,8 @@
-"""Currently untested module."""
-
 import typing as t
+from jwcrypto.jwk import JWK
 from keycloak import KeycloakOpenID, KeycloakAdmin, KeycloakOpenIDConnection
-from keycloak.exceptions import KeycloakAuthenticationError
 from authsources.source import Source, SourceAction
 from authsources.identity import User, UserID
-from authsources.json import JSONSchema
-from authsources.protocols import RequestProtocol
 
 
 class KeycloakData(t.TypedDict, total=False):
@@ -55,9 +51,14 @@ class KeycloakSource(Source):
             actions=actions
         )
 
-    def decode_token(self, token: str):
+    def decode_token(self, token: str, validate: bool = True) -> dict:
+        """The claims of the token, once its signature and its expiration are
+        checked with the public key of the realm.
+
+        Raises a ``JWException`` of jwcrypto, or a ``ValueError``.
+        Without ``validate``, anybody can have written the token.
+        """
+        if not validate:
+            return self.connector.decode_token(token=token, validate=False)
         return self.connector.decode_token(
-            token=token,
-            key=self.public_key,
-            validate=False
-        )
+            token=token, key=JWK.from_pem(self.public_key.encode()))

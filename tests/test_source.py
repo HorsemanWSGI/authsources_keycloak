@@ -1,8 +1,10 @@
 import pytest
+from types import SimpleNamespace
 from authsources_keycloak.source import KeycloakSource, KeycloakUser
 from authsources_keycloak import actions as keycloak_actions
 from authsources.protocols import Create, Getter, Delete, Groups
 from authsources.protocols import GroupCreate, GroupDelete, GroupManage
+from authsources.protocols import Challenge, Preflight, Search
 from keycloak.keycloak_admin import KeycloakAdmin
 from authsources.json import ValidationErrors
 
@@ -125,3 +127,60 @@ def test_source_group_create_delete(connection):
     assert action is not None
     result = action.delete_group('mygroup')
     assert result is True
+
+
+def test_login_search_and_token(connection):
+    source = KeycloakSource(
+        connection,
+        title="Keycloak",
+        description="Test Keycloak Source",
+        actions=(
+            keycloak_actions.Create,
+            keycloak_actions.Delete,
+            keycloak_actions.Challenge,
+            keycloak_actions.Search,
+            keycloak_actions.Preflight,
+        )
+    )
+    names = ("first", "second")
+    try:
+        for name in names:
+            source[Create].create({
+                "username": name, "password": "test", "enabled": True,
+                "email": f"{name}@test.com",
+                "firstName": name, "lastName": name})
+
+        login = source[Challenge]
+        assert login.challenge(
+            {"username": "first", "password": "test"}).id == "first"
+        assert login.challenge(
+            {"username": "first", "password": "wrong"}) is None
+
+        search = source[Search]
+        assert [u.id for u in search.search({"username": "first"})] == [
+            "first"]
+        assert search.count({"username": "first"}) == 1
+        assert search.count({}) >= 2
+
+        token = source.connector.token("first", "test")["access_token"]
+        request = SimpleNamespace(headers={"Access-Token": token})
+        assert source[Preflight].preflight(request).id == "first"
+    finally:
+        for name in names:
+            source[Delete].delete(name)
+
+
+def test_source_subgroup(connection):
+    source = KeycloakSource(
+        connection,
+        title="Keycloak",
+        description="Test Keycloak Source",
+        actions=(
+            keycloak_actions.GroupCreate,
+            keycloak_actions.GroupDelete,
+        )
+    )
+    source[GroupCreate].create_group({"name": "sub"}, parent="/test_group")
+    path = "/test_group/sub"
+    assert source.admin.get_group_by_path(path)["path"] == path
+    source[GroupDelete].delete_group(path)
