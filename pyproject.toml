@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "authsources_keycloak"
-version = "0.5"
+version = "0.6a1"
 readme = "README.md"
 authors = [
     {name = "Souheil Chelfouh", email = "trollfot@gmail.com"},
@@ -12,7 +12,7 @@ authors = [
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
-  "authsources >= 0.6",
+  "authsources >= 0.7a1",
   "jwcrypto",
   "python-keycloak",
 ]

@@ -6,7 +6,7 @@ from types import SimpleNamespace as NS
 import pytest
 from jwcrypto import jwk, jwt
 from authsources import protocols
-from authsources.errors import MagicLinkError, UserExists
+from authsources.errors import MagicLinkError, Refused, UserExists
 from authsources.source import Source
 from keycloak import KeycloakOpenID
 from keycloak.exceptions import KeycloakAuthenticationError, KeycloakPostError
@@ -112,6 +112,58 @@ def test_create_passes_extra_properties():
     }]
 
 
+def directory(duplicates=None):
+    """An admin client with a user `ana`, as Keycloak answers."""
+    ana = {"id": "1", "username": "ana", "email": "ana@x.de"}
+    realm = {} if duplicates is None else {
+        "duplicateEmailsAllowed": duplicates}
+    return NS(
+        connection=NS(realm_name="realm"),
+        get_realm=lambda name: realm,
+        get_user_id=lambda name: "1" if name.lower() == "ana" else None,
+        get_users=lambda query: (
+            [ana] if query["email"].lower() == ana["email"] else []))
+
+
+@pytest.mark.parametrize("username, email, fields", [
+    ("bob", "bob@x.de", []),
+    ("Ana", "bob@x.de", ["username"]),
+    ("bob", "Ana@x.de", ["email"]),
+    ("ana", "ana@x.de", ["username", "email"]),
+])
+def test_create_check(username, email, fields):
+    data = {"username": username, "email": email, "password": "secret"}
+    check = bound(actions.Create, directory()).check
+    if not fields:
+        assert check(data) is None
+    else:
+        with pytest.raises(Refused) as exc:
+            check(data)
+        assert list(exc.value.errors) == fields
+    assert data["password"] == "secret"
+
+
+@pytest.mark.parametrize("uid", ["ana", "Ana"])
+def test_update_check_accepts_the_same_email(uid):
+    bound(actions.Update, directory()).check(uid, {"email": "ana@x.de"})
+
+
+def test_update_check_refuses_the_email_of_another():
+    check = bound(actions.Update, directory()).check
+    check("bob", {"email": "bob@x.de"})
+    with pytest.raises(Refused) as exc:
+        check("bob", {"email": "ana@x.de"})
+    assert list(exc.value.errors) == ["email"]
+
+
+def test_check_when_the_realm_allows_duplicate_emails():
+    data = {"username": "bob", "email": "ana@x.de"}
+    bound(actions.Create, directory(True)).check(data)
+    bound(actions.Update, directory(True)).check("bob", data)
+    with pytest.raises(Refused):
+        bound(actions.Create, directory(False)).check(data)
+
+
 @pytest.mark.parametrize("config, name", [
     ({}, "Access-Token"),
     ({"header": "X-Token"}, "X-Token"),
@@ -144,11 +196,20 @@ def test_preflight_reads_the_header_by_its_name(config, name):
     (actions.MagicLink, protocols.MagicLink),
 ])
 def test_action_answers_to_its_protocol(action, protocol):
-    source = Source(
-        title="", description="", usertype=KeycloakUser, actions=(action,))
+    source = object.__new__(KeycloakSource)
+    Source.__init__(
+        source, title="", description="", usertype=KeycloakUser,
+        actions=(action,))
     assert list(source) == [protocol]
     # No method of the protocol is missing, or this would be a TypeError.
     assert isinstance(source.bind(request=None)[protocol], action)
+
+
+def test_actions_need_a_keycloak_source():
+    with pytest.raises(TypeError, match="Create is for KeycloakSource"):
+        Source(
+            title="", description="", usertype=KeycloakUser,
+            actions=(actions.Create,))
 
 
 REALM_KEY = jwk.JWK.generate(kty="RSA", size=2048)

@@ -63,6 +63,11 @@ same name, in `authsources.protocols`.
 | `MagicLink`      | needs the `keycloak-magic-link` extension on the server |
 | `Groups`, `GroupCreate`, `GroupDelete`, `GroupManage` | a group is given by its path |
 
+`Create`, `Update` and `GroupCreate` have a `check`, that a form can call before
+the action: it raises `authsources.errors.Refused` if the username, the email or the
+name of the group is already taken. If the realm allows duplicate emails, the client
+needs the `view-realm` role for `check` to know it. Without it, they are refused.
+
 `Preflight` reads the `Access-Token` header. The `config` of the source can name
 another one: `KeycloakSource(..., config={"header": "X-Token"})`. The token has to be
 signed by the realm of the source, with its active RS256 key, and not to be expired.

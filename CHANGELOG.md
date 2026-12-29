@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6a1 (unreleased)
+
+Needs authsources 0.7a1.
+
+- `Create`, `Update` and `GroupCreate` have a `check`: it raises `Refused` if the
+  username, the email or the name of the group is already taken.
+- The actions are refused by a source that is not a `KeycloakSource`, as soon as it
+  is created. They used to fail when they were used.
+
 ## 0.5 (2026-12-27)
 
 Needs authsources 0.6.

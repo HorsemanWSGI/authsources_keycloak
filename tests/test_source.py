@@ -4,7 +4,8 @@ from authsources_keycloak.source import KeycloakSource, KeycloakUser
 from authsources_keycloak import actions as keycloak_actions
 from authsources.protocols import Create, Getter, Delete, Groups
 from authsources.protocols import GroupCreate, GroupDelete, GroupManage
-from authsources.protocols import Challenge, Preflight, Search
+from authsources.protocols import Challenge, Preflight, Search, Update
+from authsources.errors import Refused
 from keycloak.keycloak_admin import KeycloakAdmin
 from authsources.json import ValidationErrors
 
@@ -184,3 +185,69 @@ def test_source_subgroup(connection):
     path = "/test_group/sub"
     assert source.admin.get_group_by_path(path)["path"] == path
     source[GroupDelete].delete_group(path)
+
+
+def refused(check, *args, **kwargs):
+    with pytest.raises(Refused) as exc:
+        check(*args, **kwargs)
+    return list(exc.value.errors)
+
+
+def test_check_users(connection):
+    source = KeycloakSource(
+        connection,
+        title="Keycloak",
+        description="Test Keycloak Source",
+        actions=(
+            keycloak_actions.Create,
+            keycloak_actions.Update,
+            keycloak_actions.Delete,
+        )
+    )
+
+    def user(name, email):
+        return {"username": name, "email": email, "password": "test"}
+
+    create, update = source[Create], source[Update]
+    try:
+        for name in ("ana", "bob"):
+            create.check(user(name, f"{name}@test.com"))
+            create.create(user(name, f"{name}@test.com"))
+
+        assert refused(create.check, user("Ana", "new@test.com")) == [
+            "username"]
+        assert refused(create.check, user("new", "Ana@test.com")) == ["email"]
+        # Only a part of the name or of the email.
+        create.check(user("an", "na@test.com"))
+
+        update.check("ana", {"email": "ana@test.com"})
+        update.check("ana", {"email": "new@test.com"})
+        assert refused(
+            update.check, "ana", {"email": "bob@test.com"}) == ["email"]
+    finally:
+        for name in ("ana", "bob"):
+            source[Delete].delete(name)
+
+
+def test_check_groups(connection):
+    source = KeycloakSource(
+        connection,
+        title="Keycloak",
+        description="Test Keycloak Source",
+        actions=(
+            keycloak_actions.GroupCreate,
+            keycloak_actions.GroupDelete,
+        )
+    )
+    action = source[GroupCreate]
+    parent = "/test_group"
+    assert refused(action.check, {"name": "test_group"}) == ["name"]
+    action.check({"name": "test_group"}, parent=parent)
+    action.check({"name": "sub"}, parent=parent)
+    action.create_group({"name": "sub"}, parent=parent)
+    try:
+        assert refused(action.check, {"name": "sub"}, parent=parent) == [
+            "name"]
+        action.check({"name": "sub"})
+    finally:
+        source[GroupDelete].delete_group("/test_group/sub")

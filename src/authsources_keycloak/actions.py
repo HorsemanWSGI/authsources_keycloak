@@ -1,14 +1,34 @@
 import json
 import typing as t
 from authsources import source, protocols
-from authsources.errors import MagicLinkError, UserExists
+from authsources.errors import MagicLinkError, Refused, UserExists
 from authsources.json import JSONSchema
 from jwcrypto.common import JWException
+from keycloak import KeycloakAdmin
 from keycloak.exceptions import KeycloakAuthenticationError, KeycloakPostError
-from authsources_keycloak.source import KeycloakUser
+from authsources_keycloak.source import KeycloakSource, KeycloakUser
 
 
-class Fetch(source.SourceAction, protocols.Fetch):
+class KeycloakAction(source.SourceAction):
+    """They use the connections of a `KeycloakSource`: no other can have them."""
+    __toolset__ = KeycloakSource
+
+
+def email_owner(admin: KeycloakAdmin, email: str | None) -> str | None:
+    """The username of the user that prevents others from having this email."""
+    if not email:
+        return None
+    users = admin.get_users({"email": email, "exact": True, "max": 1})
+    if not users:
+        return None
+    # Only a client with the `view-realm` role gets this setting.
+    realm = admin.get_realm(admin.connection.realm_name)
+    if realm.get("duplicateEmailsAllowed"):
+        return None
+    return users[0]["username"]
+
+
+class Fetch(KeycloakAction, protocols.Fetch):
 
     schema = None
 
@@ -21,7 +41,7 @@ class Fetch(source.SourceAction, protocols.Fetch):
             return user
 
 
-class Preflight(source.SourceAction, protocols.Preflight):
+class Preflight(KeycloakAction, protocols.Preflight):
 
     schema = None
 
@@ -40,7 +60,7 @@ class Preflight(source.SourceAction, protocols.Preflight):
             return user
 
 
-class Search(source.SourceAction, protocols.Search):
+class Search(KeycloakAction, protocols.Search):
 
     schema = JSONSchema({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -69,7 +89,7 @@ class Search(source.SourceAction, protocols.Search):
             yield self.source.usertype(user['username'], data=user)
 
 
-class Challenge(source.SourceAction, protocols.Challenge):
+class Challenge(KeycloakAction, protocols.Challenge):
 
     schema = JSONSchema({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -115,7 +135,7 @@ class Challenge(source.SourceAction, protocols.Challenge):
         return user
 
 
-class Create(source.SourceAction, protocols.Create):
+class Create(KeycloakAction, protocols.Create):
 
     schema = JSONSchema({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -138,6 +158,16 @@ class Create(source.SourceAction, protocols.Create):
         "required": ["username", "password", "email"],
     })
 
+    def check(self, data: dict) -> None:
+        admin = self.source.admin
+        errors = {}
+        if admin.get_user_id(data["username"]):
+            errors["username"] = "This username is already taken."
+        if email_owner(admin, data.get("email")):
+            errors["email"] = "This email is already taken."
+        if errors:
+            raise Refused(errors)
+
     def create(self, data: dict) -> bool:
         self.schema.validate(data)
         pwd = data.pop("password")
@@ -156,7 +186,7 @@ class Create(source.SourceAction, protocols.Create):
         return True
 
 
-class Update(source.SourceAction, protocols.Update):
+class Update(KeycloakAction, protocols.Update):
 
     schema = JSONSchema({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -171,6 +201,12 @@ class Update(source.SourceAction, protocols.Update):
         "required": ["email"],
     })
 
+    def check(self, uid: str, data: dict) -> None:
+        owner = email_owner(self.source.admin, data.get("email"))
+        # Keycloak writes the usernames in lower case.
+        if owner and owner != uid.lower():
+            raise Refused({"email": "This email is already taken."})
+
     def update(self, uid: str, data: dict) -> bool:
         self.schema.validate(data)
         if kuid := self.source.admin.get_user_id(uid):
@@ -182,7 +218,7 @@ class Update(source.SourceAction, protocols.Update):
         return False
 
 
-class Delete(source.SourceAction, protocols.Delete):
+class Delete(KeycloakAction, protocols.Delete):
 
     schema = None
 
@@ -193,7 +229,7 @@ class Delete(source.SourceAction, protocols.Delete):
         return False
 
 
-class Groups(source.SourceAction, protocols.Groups):
+class Groups(KeycloakAction, protocols.Groups):
 
     schema = None
 
@@ -206,7 +242,7 @@ class Groups(source.SourceAction, protocols.Groups):
         return self.source.admin.get_user_groups(user_id=kuid)
 
 
-class GroupCreate(source.SourceAction, protocols.GroupCreate):
+class GroupCreate(KeycloakAction, protocols.GroupCreate):
 
     schema = JSONSchema({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -226,6 +262,18 @@ class GroupCreate(source.SourceAction, protocols.GroupCreate):
         "required": ["name"],
     })
 
+    def check(self, data: dict, *, parent: str | None = None) -> None:
+        admin = self.source.admin
+        query = {"search": data["name"], "exact": True}
+        if parent is None:
+            siblings = admin.get_groups(query)
+        else:
+            siblings = admin.get_group_children(
+                admin.get_group_by_path(parent)["id"], query)
+        # The search also finds the parents of the groups of this name.
+        if any(group["name"] == data["name"] for group in siblings):
+            raise Refused({"name": "This group already exists."})
+
     def create_group(self, data: dict, *, parent: str | None = None) -> bool:
         self.schema.validate(data)
         if parent is not None:
@@ -234,7 +282,7 @@ class GroupCreate(source.SourceAction, protocols.GroupCreate):
         return True
 
 
-class GroupDelete(source.SourceAction, protocols.GroupDelete):
+class GroupDelete(KeycloakAction, protocols.GroupDelete):
 
     def delete_group(self, groupid: str) -> bool:
         group = self.source.admin.get_group_by_path(groupid)
@@ -242,7 +290,7 @@ class GroupDelete(source.SourceAction, protocols.GroupDelete):
         return True
 
 
-class GroupManage(source.SourceAction, protocols.GroupManage):
+class GroupManage(KeycloakAction, protocols.GroupManage):
 
     schema = None
 
@@ -268,7 +316,7 @@ class GroupManage(source.SourceAction, protocols.GroupManage):
         return True
 
 
-class ChangePassword(source.SourceAction, protocols.ChangePassword):
+class ChangePassword(KeycloakAction, protocols.ChangePassword):
 
     schema = None
 
@@ -283,7 +331,7 @@ class ChangePassword(source.SourceAction, protocols.ChangePassword):
         return False
 
 
-class MagicLink(source.SourceAction, protocols.MagicLink):
+class MagicLink(KeycloakAction, protocols.MagicLink):
     """Magic links through the ``keycloak-magic-link`` extension, that
     needs to be deployed on the Keycloak server.
 
